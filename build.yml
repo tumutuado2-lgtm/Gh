@@ -1,0 +1,290 @@
+name: Turbo HD v2
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compilar FFmpeg para Android
+        run: |
+          git clone --depth 1 --branch n7.1 https://github.com/FFmpeg/FFmpeg.git ff
+          cd ff
+          T=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          ./configure --target-os=android --arch=aarch64 --enable-cross-compile \
+            --cc=$T/aarch64-linux-android29-clang --cxx=$T/aarch64-linux-android29-clang++ \
+            --nm=$T/llvm-nm --ar=$T/llvm-ar --ranlib=$T/llvm-ranlib --strip=$T/llvm-strip \
+            --enable-gpl --enable-jni --enable-mediacodec \
+            --disable-doc --disable-ffplay --disable-ffprobe --disable-debug \
+            --extra-ldflags="-Wl,-z,max-page-size=16384"
+          make -j$(nproc)
+          mkdir -p ../app/src/main/jniLibs/arm64-v8a
+          cp ffmpeg ../app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+
+      - name: Criar o app
+        run: |
+          mkdir -p app/src/main/java/turbo/hd app/src/main/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'turbo.hd'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'turbo.hd'
+              minSdk 29
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            packaging { jniLibs { useLegacyPackaging true } }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="Turbo HD" android:extractNativeLibs="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true"
+                  android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/turbo/hd/Main.java <<'EOF'
+          package turbo.hd;
+          import android.app.Activity;
+          import android.content.*;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.webkit.*;
+          import java.io.*;
+          import java.nio.file.Files;
+          import java.util.*;
+          import java.util.regex.*;
+          import org.json.JSONObject;
+
+          public class Main extends Activity {
+            WebView web;
+            volatile java.lang.Process proc;
+            volatile boolean cancelled, busy;
+            int res = 1080;
+            boolean max = false;
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(128);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.addJavascriptInterface(this, "A");
+              web.setBackgroundColor(0xFF120B2E);
+              web.loadUrl("file:///android_asset/index.html");
+              setContentView(web);
+            }
+
+            @JavascriptInterface
+            public void pick(int r, boolean m) {
+              if (busy) return;
+              res = r;
+              max = m;
+              Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*");
+              i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/*", "video/*"});
+              startActivityForResult(i, 1);
+            }
+
+            @JavascriptInterface
+            public void cancel() {
+              cancelled = true;
+              if (proc != null) proc.destroy();
+            }
+
+            protected void onActivityResult(int q, int code, Intent d) {
+              if (code != RESULT_OK || d == null) return;
+              Uri u = d.getData();
+              busy = true;
+              cancelled = false;
+              new Thread(() -> work(u)).start();
+            }
+
+            void js(String f, String s) {
+              runOnUiThread(() -> web.evaluateJavascript(f + "(" + JSONObject.quote(s) + ")", null));
+            }
+
+            void work(Uri u) {
+              File in = new File(getCacheDir(), "in");
+              File out = null;
+              try {
+                String type = getContentResolver().getType(u);
+                boolean video = type != null && type.startsWith("video");
+                js("start", video ? "Preparando o vídeo" : "Preparando a foto");
+                try (InputStream s = getContentResolver().openInputStream(u)) {
+                  Files.copy(s, in.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                out = new File(getCacheDir(), "TurboHD_" + System.currentTimeMillis() + (video ? ".mp4" : ".jpg"));
+                int code;
+                if (video) {
+                  String scale = "scale='if(gt(iw,ih),-2," + res + ")':'if(gt(iw,ih)," + res + ",-2)':flags=lanczos";
+                  String fps = max ? "minterpolate=fps=130:mi_mode=mci:mc_mode=aobmc:vsbmc=1" : "framerate=fps=130";
+                  String vf = fps + "," + scale + ",unsharp=5:5:0.8,format=yuv420p";
+                  String rate = res >= 2160 ? "60M" : res >= 1440 ? "35M" : "22M";
+                  code = run(in, out, vf, "-c:v", "h264_mediacodec", "-b:v", rate);
+                  if (code != 0 && !cancelled) code = run(in, out, vf, "-c:v", "mpeg4", "-q:v", "3");
+                } else {
+                  Bitmap bmp = ImageDecoder.decodeBitmap(ImageDecoder.createSource(in),
+                      (dec, info, src) -> dec.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE));
+                  try (OutputStream o = new FileOutputStream(in)) {
+                    bmp.compress(Bitmap.CompressFormat.PNG, 100, o);
+                  }
+                  bmp.recycle();
+                  code = run(in, out, "scale='min(iw*2,8000)':-2:flags=lanczos,unsharp=5:5:0.9",
+                      "-frames:v", "1", "-q:v", "2", "-pix_fmt", "yuvj420p");
+                }
+                if (cancelled) js("fail", "Cancelado.");
+                else if (code != 0) js("fail", "Não deu certo. Tente um arquivo menor ou uma resolução menor.");
+                else {
+                  save(out, video);
+                  js("done", "Salvo na galeria, na pasta TurboHD");
+                }
+              } catch (Throwable e) {
+                js("fail", "Erro: " + e.getMessage());
+              } finally {
+                in.delete();
+                if (out != null) out.delete();
+                busy = false;
+              }
+            }
+
+            int run(File in, File out, String vf, String... enc) throws Exception {
+              List<String> c = new ArrayList<>(Arrays.asList(
+                  getApplicationInfo().nativeLibraryDir + "/libffmpeg.so", "-y", "-nostdin",
+                  "-i", in.getPath(), "-map", "0:v:0", "-map", "0:a?", "-vf", vf));
+              c.addAll(Arrays.asList(enc));
+              if (out.getName().endsWith("mp4")) c.addAll(Arrays.asList("-c:a", "aac", "-b:a", "192k"));
+              c.add(out.getPath());
+              if (cancelled) return 1;
+              proc = new ProcessBuilder(c).redirectErrorStream(true).start();
+              Pattern p = Pattern.compile("(Duration: |time=)(\\d+):(\\d+):([\\d.]+)");
+              double total = 0;
+              try (BufferedReader r = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                for (String line; (line = r.readLine()) != null; ) {
+                  Matcher m = p.matcher(line);
+                  if (!m.find()) continue;
+                  double t = Integer.parseInt(m.group(2)) * 3600 + Integer.parseInt(m.group(3)) * 60
+                      + Double.parseDouble(m.group(4));
+                  if (m.group(1).startsWith("D")) total = t;
+                  else if (total > 0) js("progress", String.valueOf((int) Math.min(99, t * 100 / total)));
+                }
+              }
+              return proc.waitFor();
+            }
+
+            void save(File f, boolean video) throws Exception {
+              ContentValues v = new ContentValues();
+              v.put("_display_name", f.getName());
+              v.put("mime_type", video ? "video/mp4" : "image/jpeg");
+              v.put("relative_path", (video ? "Movies" : "Pictures") + "/TurboHD");
+              Uri base = video ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                  : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+              Uri u = getContentResolver().insert(base, v);
+              try (OutputStream o = getContentResolver().openOutputStream(u)) {
+                Files.copy(f.toPath(), o);
+              }
+            }
+          }
+          EOF
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!doctype html><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          *{box-sizing:border-box;margin:0;font-family:sans-serif;-webkit-tap-highlight-color:transparent}
+          body{background:#120b2e;color:#f3efff;min-height:100vh;padding:28px 20px;text-align:center}
+          canvas{position:fixed;inset:0;width:100%;height:100%;z-index:-1}
+          h1{font:900 56px/1 sans-serif-condensed,sans-serif;letter-spacing:-1px;
+            background:linear-gradient(100deg,#5ef2ff,#fff,#ff5fd2,#5ef2ff);background-size:300%;
+            -webkit-background-clip:text;color:transparent;animation:shine 5s linear infinite}
+          @keyframes shine{to{background-position:300%}}
+          p{opacity:.8;margin-top:8px}
+          #ring{--v:0;width:230px;height:230px;margin:34px auto;border-radius:50%;display:grid;place-items:center;
+            background:conic-gradient(#5ef2ff,#ff5fd2 calc(var(--v)*1%),#ffffff1c 0);
+            box-shadow:0 0 60px #7a4dff88;transition:.4s;animation:breathe 3s ease-in-out infinite}
+          #ring b{width:204px;height:204px;border-radius:50%;background:#190f3d;display:grid;place-items:center;font-size:52px}
+          @keyframes breathe{50%{transform:scale(1.04)}}
+          .row{display:flex;gap:8px;margin:12px auto;max-width:380px}
+          button{flex:1;padding:14px 4px;border:1px solid #ffffff30;border-radius:14px;background:#ffffff12;
+            color:inherit;font-size:15px;transition:.25s}
+          button:active{transform:scale(.94)}
+          button.on{background:#5ef2ff;color:#120b2e;font-weight:700;box-shadow:0 0 22px #5ef2ff99}
+          #go{width:100%;max-width:380px;margin-top:12px;padding:19px;border:0;font-size:19px;font-weight:800;
+            background:linear-gradient(100deg,#7a4dff,#ff5fd2);box-shadow:0 8px 30px #ff5fd266}
+          .busy .row{opacity:.3;pointer-events:none}
+          .busy #ring{animation-duration:1s}
+          </style>
+          <canvas id="c"></canvas>
+          <h1>Turbo HD</h1>
+          <p id="msg">Escolha a qualidade e envie uma foto ou vídeo</p>
+          <div id="ring"><b id="pc">130</b></div>
+          <div class="row" id="res">
+            <button class="on" data-v="1080">1080p</button><button data-v="1440">2K</button><button data-v="2160">4K</button>
+          </div>
+          <div class="row" id="mode">
+            <button class="on" data-v="0">Rápido</button><button data-v="1">Máximo (lento)</button>
+          </div>
+          <button id="go">Escolher arquivo</button>
+          <script>
+          const $=id=>document.getElementById(id);
+          let busy=false,speed=1;
+          for(const g of ['res','mode'])$(g).onclick=e=>{
+            if(!e.target.dataset.v)return;
+            for(const b of $(g).children)b.classList.toggle('on',b===e.target);
+          };
+          const val=g=>+$(g).querySelector('.on').dataset.v;
+          $('go').onclick=()=>busy?A.cancel():A.pick(val('res'),!!val('mode'));
+          function state(b,pc,msg){
+            busy=b;speed=b?7:1;
+            document.body.classList.toggle('busy',b);
+            $('go').textContent=b?'Cancelar':'Escolher arquivo';
+            $('pc').textContent=pc;$('msg').textContent=msg;
+          }
+          function start(m){state(true,'0%',m+'. Deixe o app aberto.');$('ring').style.setProperty('--v',0)}
+          function progress(p){$('pc').textContent=p+'%';$('ring').style.setProperty('--v',p)}
+          function done(m){state(false,'✓',m);$('ring').style.setProperty('--v',100)}
+          function fail(m){state(false,'!',m)}
+          const c=$('c'),x=c.getContext('2d');
+          let W,H;
+          const size=()=>{W=c.width=innerWidth;H=c.height=innerHeight};
+          size();onresize=size;
+          const stars=Array.from({length:90},()=>({x:Math.random(),y:Math.random(),z:Math.random()+.2}));
+          (function draw(){
+            x.clearRect(0,0,W,H);
+            for(const s of stars){
+              s.y+=.0012*s.z*speed;if(s.y>1){s.y=0;s.x=Math.random()}
+              x.fillStyle=s.z>.8?'#ff5fd2':'#5ef2ff';
+              x.globalAlpha=s.z*.6;
+              x.fillRect(s.x*W,s.y*H,2*s.z,3*s.z*speed);
+            }
+            requestAnimationFrame(draw);
+          })();
+          </script>
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TurboHD-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
